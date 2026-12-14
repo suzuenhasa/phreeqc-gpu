@@ -1,0 +1,9 @@
+{
+  "n_cells": 100000, "n_species": 32, "n_minerals": 6,
+  "gpu_sec": 0.22998, "cells_per_sec_M": 0.435,
+  "cpu_1t_sec": 10.8291, "speedup_vs_1t_cpp": 47.1,
+  "cpu_8t_sec": 2.0253, "speedup_vs_8t_cpp": 8.8,
+  "fp64_max_abs_diff": 1.023e-11, "converged": 100000, "avg_iters": 42.96,
+  "usgs_seawater": {"I_mol_kg": 0.6745, "SI_calcite": 0.7533, "SI_aragonite": 0.6093, "SI_gypsum": -0.6366, "log10_pCO2": -3.3935, "pCO2_ppm": 404.1, "free_Ca_pct": 89.59, "CaSO4_pct": 9.73, "free_Mg_pct": 86.58, "MgSO4_pct": 12.76},
+  "ocean_acidification_aragonite_tipping": {"pH": 7.606, "pCO2_ppm": 1838.0}
+}

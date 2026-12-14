@@ -1,0 +1,6 @@
+*.bin
+phreeqc_gpu
+phreeqc-gpu
+data/
+__pycache__/
+*.pyc
