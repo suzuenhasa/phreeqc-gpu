@@ -388,9 +388,344 @@ __global__ void phreeqc_batch_kernel(
     for (int j = 0; j < 20; ++j) dst[j] = res[j];
 }
 
+// =============================================================================
+// Pure FP32 Hi-Lo (Double-Single, ~48-bit significand, ZERO .f64 PTX ops!)
+// =============================================================================
+struct ds { float hi; float lo; };
+
+static inline float2 to_f2(double v) {
+    float hi = (float)v;
+    float lo = (float)(v - (double)hi);
+    return make_float2(hi, lo);
+}
+__device__ __forceinline__ ds f2_ds(float2 v) { return {v.x, v.y}; }
+__device__ __forceinline__ ds ds_make(float a) { return {a, 0.0f}; }
+__device__ __forceinline__ ds quick_two_sum(float a, float b) {
+    float s = __fadd_rn(a, b);
+    return { s, __fsub_rn(b, __fsub_rn(s, a)) };
+}
+__device__ __forceinline__ ds two_sum(float a, float b) {
+    float s  = __fadd_rn(a, b);
+    float bb = __fsub_rn(s, a);
+    return { s, __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb)) };
+}
+__device__ __forceinline__ ds two_prod(float a, float b) {
+    float p = __fmul_rn(a, b);
+    return { p, __fmaf_rn(a, b, -p) };
+}
+__device__ __forceinline__ ds ds_add(ds a, ds b) {
+    ds s = two_sum(a.hi, b.hi);
+    return quick_two_sum(s.hi, __fadd_rn(s.lo, __fadd_rn(a.lo, b.lo)));
+}
+__device__ __forceinline__ ds ds_sub(ds a, ds b) { return ds_add(a, {-b.hi, -b.lo}); }
+__device__ __forceinline__ ds ds_add_f(ds a, float b) {
+    ds s = two_sum(a.hi, b);
+    return quick_two_sum(s.hi, __fadd_rn(s.lo, a.lo));
+}
+__device__ __forceinline__ ds ds_mul(ds a, ds b) {
+    ds p = two_prod(a.hi, b.hi);
+    return quick_two_sum(p.hi, __fadd_rn(p.lo, __fmaf_rn(a.hi, b.lo, __fmul_rn(a.lo, b.hi))));
+}
+__device__ __forceinline__ ds ds_mul_f(ds a, float b) {
+    ds p = two_prod(a.hi, b);
+    return quick_two_sum(p.hi, __fmaf_rn(a.lo, b, p.lo));
+}
+__device__ __forceinline__ ds ds_div(ds a, ds b) {
+    float q1 = __fdiv_rn(a.hi, b.hi);
+    ds r = ds_sub(a, ds_mul_f(b, q1));
+    return quick_two_sum(q1, __fdiv_rn(r.hi, b.hi));
+}
+__device__ __forceinline__ ds ds_sqrt(ds a) {
+    if (a.hi <= 0.0f) return {0.0f, 0.0f};
+    float y = sqrtf(a.hi);
+    ds q = ds_div(a, {y, 0.0f});
+    return ds_mul_f(ds_add({y, 0.0f}, q), 0.5f);
+}
+__device__ __forceinline__ ds ds_exp(ds x) {
+    if (x.hi < -86.0f) return {0.0f, 0.0f};
+    if (x.hi >  86.0f) return {2.235247e37f, 0.0f};
+    constexpr float INV_LN2 =  1.442695022f;
+    constexpr float LN2_HI  =  6.931471825e-01f;
+    constexpr float LN2_LO  = -1.904654212e-09f;
+    float kf = rintf(__fmul_rn(x.hi, INV_LN2));
+    int k = (int)kf;
+    ds r = ds_sub(x, ds_mul_f({LN2_HI, LN2_LO}, kf));
+    float rf = r.hi;
+    float tail = 2.0876757e-9f;
+    tail = __fmaf_rn(tail, rf, 2.5052108e-8f);
+    tail = __fmaf_rn(tail, rf, 2.7557319e-7f);
+    tail = __fmaf_rn(tail, rf, 2.7557319e-6f);
+    tail = __fmaf_rn(tail, rf, 2.4801587e-5f);
+    tail = __fmaf_rn(tail, rf, 1.9841270e-4f);
+    ds p = ds_add_f({1.388888923e-03f, -3.363109444e-11f}, __fmul_rn(rf, tail));
+    p = ds_add({8.333333768e-03f, -4.346172033e-10f}, ds_mul(r, p));
+    p = ds_add({4.166666791e-02f, -1.241763470e-09f}, ds_mul(r, p));
+    p = ds_add({1.666666716e-01f, -4.967053879e-09f}, ds_mul(r, p));
+    p = ds_add({5.000000000e-01f,  0.000000000e+00f}, ds_mul(r, p));
+    p = ds_add_f(ds_mul(r, p), 1.0f);
+    ds ex = ds_add_f(ds_mul(r, p), 1.0f);
+    float sc = __int_as_float((k + 127) << 23);
+    return { __fmul_rn(ex.hi, sc), __fmul_rn(ex.lo, sc) };
+}
+__device__ __forceinline__ ds ds_log(ds a) {
+    float y0 = logf(a.hi);
+    ds e = ds_add_f(ds_mul(a, ds_exp({-y0, 0.0f})), -1.0f);
+    ds corr = ds_add_f(e, __fmul_rn(-0.5f, __fmul_rn(e.hi, e.hi)));
+    return ds_add_f(corr, y0);
+}
+
+struct SpeciesDefDS {
+    int8_t nu[N_MAST];
+    int8_t z;
+    float2 logK25;
+    float2 dH_kJ;
+    float2 dh_a;
+    float2 dh_b;
+};
+__constant__ SpeciesDefDS c_sp_ds[N_SPEC];
+
+__device__ __forceinline__ ds logK_T_ds(ds logK25, ds dH_kJ, ds T_K) {
+    // 0.0191447572496, 1/298.15 = 0.00335401643468053
+    constexpr ds R_LN10 = { 1.914475672e-02f,  5.291362708e-10f };
+    constexpr ds INV298 = { 3.354016459e-03f, -2.416301297e-11f };
+    ds term = ds_mul(ds_div(dH_kJ, R_LN10), ds_sub(ds_div({1.0f, 0.0f}, T_K), INV298));
+    return ds_sub(logK25, term);
+}
+__device__ __forceinline__ ds log10_gamma_ds(int z, ds dh_a, ds dh_b, ds I, ds A, ds B) {
+    if (z == 0) return ds_mul(dh_b, I);
+    ds sqrtI = ds_sqrt(I);
+    float z2 = (float)(z * z);
+    ds Az2 = ds_mul_f(A, -z2);
+    if (dh_a.hi > 0.0f) {
+        ds den = ds_add_f(ds_mul(ds_mul(B, dh_a), sqrtI), 1.0f);
+        return ds_add(ds_div(ds_mul(Az2, sqrtI), den), ds_mul(dh_b, I));
+    } else {
+        ds t1 = ds_div(sqrtI, ds_add_f(sqrtI, 1.0f));
+        return ds_mul(Az2, ds_sub(t1, ds_mul(I, {3.000000119e-01f, -1.192092896e-08f})));
+    }
+}
+
+__global__ void phreeqc_batch_hilo_kernel(
+    const float2* __restrict__ T_arr,
+    const float2* __restrict__ pH_arr,
+    const float2* __restrict__ tot_arr, // [N_cells, N_MAST]
+    float2*       __restrict__ out_arr, // [N_cells, 20]
+    int N_cells)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N_cells) return;
+
+    ds T_C   = f2_ds(T_arr[idx]);
+    ds pH_in = f2_ds(pH_arr[idx]);
+    ds totals[N_MAST];
+    const float2* src = tot_arr + (size_t)idx * N_MAST;
+    for (int k = 0; k < N_MAST; ++k) totals[k] = f2_ds(src[k]);
+
+    constexpr ds LN10  = { 2.302585125e+00f, -3.197543652e-08f };
+    constexpr ds INV_LN10 = { 4.342944920e-01f, -1.090319037e-08f };
+    constexpr ds T273  = { 2.731499939e+02f,  6.103515625e-06f };
+
+    ds T_K = ds_add(T_C, T273);
+    ds TC2 = ds_mul(T_C, T_C);
+    // A = 0.4918 + 0.0006614*T_C + 4.975e-6*T_C^2
+    ds dhA = ds_add(ds_add({4.918000102e-01f, -1.020431519e-08f},
+                           ds_mul(T_C, {6.613999722e-04f, 2.783490599e-11f})),
+                    ds_mul(TC2, {4.974999978e-06f, 2.212172711e-14f}));
+    // B = 0.3241 + 0.0001600*T_C + 3.91e-7*T_C^2
+    ds dhB = ds_add(ds_add({3.240999877e-01f, 1.225471497e-08f},
+                           ds_mul(T_C, {1.599999960e-04f, 4.027970147e-12f})),
+                    ds_mul(TC2, {3.909999891e-07f, 1.090776471e-14f}));
+
+    ds lk[N_SPEC];
+    for (int i = 0; i < N_SPEC; ++i)
+        lk[i] = logK_T_ds(f2_ds(c_sp_ds[i].logK25), f2_ds(c_sp_ds[i].dH_kJ), T_K);
+
+    bool fixed_pH = (pH_in.hi >= 0.0f);
+    ds x[N_MAST], logg[N_SPEC];
+    for (int i = 0; i < N_SPEC; ++i) logg[i] = {0.0f, 0.0f};
+
+    ds I = {0.0f, 0.0f};
+    for (int k = 1; k < N_MAST; ++k) {
+        ds tk = (totals[k].hi > 1e-18f) ? totals[k] : ds_make(1e-18f);
+        x[k] = ds_log(ds_mul_f(tk, 0.7f));
+        I = ds_add(I, ds_mul_f(tk, 0.5f * (float)(c_sp_ds[k].z * c_sp_ds[k].z)));
+    }
+    x[0] = fixed_pH ? ds_mul({-pH_in.hi, -pH_in.lo}, LN10) : ds_mul_f(LN10, -7.5f);
+    if (totals[5].hi > 1e-18f) {
+        float pH_est = fixed_pH ? pH_in.hi : 7.5f;
+        float log_co3 = log10f(totals[5].hi) - fmaxf(0.0f, 10.33f - pH_est);
+        x[5] = ds_mul_f(LN10, log_co3);
+    }
+
+    ds m[N_SPEC];
+    float max_res = 1.0f;
+    int it = 0;
+    const int MAX_IT = 60;
+    int dim = fixed_pH ? (N_MAST - 1) : N_MAST;
+    int off = fixed_pH ? 1 : 0;
+
+    for (it = 0; it < MAX_IT; ++it) {
+        for (int i = 0; i < N_SPEC; ++i)
+            logg[i] = log10_gamma_ds(c_sp_ds[i].z, f2_ds(c_sp_ds[i].dh_a), f2_ds(c_sp_ds[i].dh_b), I, dhA, dhB);
+
+        if (fixed_pH) x[0] = ds_mul(ds_sub({-pH_in.hi, -pH_in.lo}, logg[0]), LN10);
+
+        ds loga_m[N_MAST];
+        for (int k = 0; k < N_MAST; ++k) loga_m[k] = ds_add(ds_mul(x[k], INV_LN10), logg[k]);
+
+        ds I_new = {0.0f, 0.0f};
+        for (int i = 0; i < N_SPEC; ++i) {
+            ds lm = ds_sub(lk[i], logg[i]);
+            for (int k = 0; k < N_MAST; ++k) {
+                int8_t nu = c_sp_ds[i].nu[k];
+                if (nu != 0) lm = ds_add(lm, ds_mul_f(loga_m[k], (float)nu));
+            }
+            if (lm.hi >  20.0f) lm = { 20.0f, 0.0f};
+            if (lm.hi < -37.0f) lm = {-37.0f, 0.0f};
+            m[i] = ds_exp(ds_mul(lm, LN10));
+            int z = c_sp_ds[i].z;
+            if (z != 0) I_new = ds_add(I_new, ds_mul_f(m[i], 0.5f * (float)(z * z)));
+        }
+        ds dI = ds_sub(I_new, I);
+        I = (it == 0) ? I_new : ds_mul_f(ds_add(I, I_new), 0.5f);
+        if (I.hi > 6.0f) I = {6.0f, 0.0f};
+
+        ds F[N_MAST];
+        ds A[N_MAST][N_MAST + 1];
+        for (int r = 0; r < dim; ++r) {
+            F[r] = {0.0f, 0.0f};
+            for (int c = 0; c < dim; ++c) A[r][c] = {0.0f, 0.0f};
+        }
+        for (int i = 0; i < N_SPEC; ++i) {
+            ds mi = m[i];
+            for (int r = 0; r < dim; ++r) {
+                int kr = r + off;
+                int8_t wr = (!fixed_pH && kr == 0) ? c_sp_ds[i].z : c_sp_ds[i].nu[kr];
+                if (wr == 0) continue;
+                ds wmi = (wr == 1) ? mi : ((wr == -1) ? ds{-mi.hi, -mi.lo} : ds_mul_f(mi, (float)wr));
+                F[r] = ds_add(F[r], wmi);
+                for (int c = 0; c < dim; ++c) {
+                    int8_t nuc = c_sp_ds[i].nu[c + off];
+                    if (nuc != 0) {
+                        ds term = (nuc == 1) ? wmi : ((nuc == -1) ? ds{-wmi.hi, -wmi.lo} : ds_mul_f(wmi, (float)nuc));
+                        A[r][c] = ds_add(A[r][c], term);
+                    }
+                }
+            }
+        }
+        max_res = 0.0f;
+        for (int r = 0; r < dim; ++r) {
+            int kr = r + off;
+            if (kr >= 1) {
+                ds tk = (totals[kr].hi > 1e-18f) ? totals[kr] : ds_make(1e-18f);
+                F[r] = ds_sub(F[r], tk);
+                float rel = fabsf(F[r].hi) / tk.hi;
+                if (rel > max_res) max_res = rel;
+            } else {
+                float rel = fabsf(F[r].hi) / fmaxf(I.hi, 1e-6f);
+                if (rel > max_res) max_res = rel;
+            }
+            A[r][dim] = {-F[r].hi, -F[r].lo};
+        }
+        if (max_res < 1e-12f && fabsf(dI.hi) < 1e-11f * fmaxf(I.hi, 1e-6f)) { ++it; break; }
+
+        // 10x10 Gaussian elimination with partial pivoting in pure FP32 Hi-Lo!
+        for (int p = 0; p < dim; ++p) {
+            int piv = p;
+            float best = fabsf(A[p][p].hi);
+            for (int r = p + 1; r < dim; ++r) {
+                float v = fabsf(A[r][p].hi);
+                if (v > best) { best = v; piv = r; }
+            }
+            if (piv != p) {
+                for (int c = p; c <= dim; ++c) { ds t = A[p][c]; A[p][c] = A[piv][c]; A[piv][c] = t; }
+            }
+            ds diag = A[p][p];
+            if (fabsf(diag.hi) < 1e-30f) diag = {(diag.hi >= 0.0f ? 1e-30f : -1e-30f), 0.0f};
+            ds invd = ds_div({1.0f, 0.0f}, diag);
+            for (int r = p + 1; r < dim; ++r) {
+                ds f = ds_mul(A[r][p], invd);
+                for (int c = p + 1; c <= dim; ++c) A[r][c] = ds_sub(A[r][c], ds_mul(f, A[p][c]));
+            }
+        }
+        ds dx[N_MAST];
+        for (int r = dim - 1; r >= 0; --r) {
+            ds s = A[r][dim];
+            for (int c = r + 1; c < dim; ++c) s = ds_sub(s, ds_mul(A[r][c], dx[c]));
+            ds diag = A[r][r];
+            if (fabsf(diag.hi) < 1e-30f) diag = {1e-30f, 0.0f};
+            dx[r] = ds_div(s, diag);
+        }
+        float max_step = 0.0f;
+        for (int r = 0; r < dim; ++r) max_step = fmaxf(max_step, fabsf(dx[r].hi));
+        float sc = (max_step > 2.5f) ? (2.5f / max_step) : 1.0f;
+        for (int r = 0; r < dim; ++r) {
+            x[r + off] = ds_add(x[r + off], ds_mul_f(dx[r], sc));
+            if (x[r + off].hi < -85.0f) x[r + off] = {-85.0f, 0.0f};
+            if (x[r + off].hi >  10.0f) x[r + off] = { 10.0f, 0.0f};
+        }
+    }
+
+    ds loga_m[N_MAST];
+    for (int k = 0; k < N_MAST; ++k) loga_m[k] = ds_add(ds_mul(x[k], INV_LN10), logg[k]);
+    ds cat = {0.0f, 0.0f}, ani = {0.0f, 0.0f};
+    for (int i = 0; i < N_SPEC; ++i) {
+        int z = c_sp_ds[i].z;
+        if (z > 0) cat = ds_add(cat, ds_mul_f(m[i], (float)z));
+        else if (z < 0) ani = ds_add(ani, ds_mul_f(m[i], (float)(-z)));
+    }
+    ds ca_sum = ds_add(cat, ani);
+    if (ca_sum.hi < 1e-18f) ca_sum = {1e-18f, 0.0f};
+    ds cb_pct = ds_mul_f(ds_div(ds_sub(cat, ani), ca_sum), 100.0f);
+
+    ds logK_cal  = logK_T_ds({-8.479999542e+00f, -4.577636719e-07f}, {-9.611000061e+00f,  6.103515625e-08f}, T_K);
+    ds logK_arag = logK_T_ds({-8.336000443e+00f,  4.425048828e-07f}, {-1.083199978e+01f, -2.212524414e-07f}, T_K);
+    ds logK_dol  = logK_T_ds({-1.709000015e+01f,  1.525878906e-07f}, {-3.947999954e+01f, -4.577636719e-07f}, T_K);
+    ds logK_gyp  = logK_T_ds({-4.579999924e+00f, -7.629394531e-08f}, {-4.560000002e-01f,  2.384185791e-10f}, T_K);
+    ds logK_sid  = logK_T_ds({-1.089000034e+01f,  3.433227539e-07f}, {-1.038000011e+01f,  1.144409180e-07f}, T_K);
+    ds logK_qtz  = logK_T_ds({-3.980000019e+00f,  1.907348633e-08f}, { 2.506200027e+01f, -2.746582031e-07f}, T_K);
+    ds logK_co2g = logK_T_ds({-1.468000054e+00f,  5.435943604e-08f}, {-1.998299980e+01f, -1.983642578e-07f}, T_K);
+
+    ds m12 = (m[12].hi > 1e-37f) ? m[12] : ds_make(1e-37f);
+    ds loga_co2aq = ds_add(ds_mul(ds_log(m12), INV_LN10), logg[12]);
+
+    ds res[20];
+    res[0]  = {-loga_m[0].hi, -loga_m[0].lo};
+    res[1]  = I;
+    res[2]  = cb_pct;
+    res[3]  = ds_sub(ds_add(loga_m[1], loga_m[5]), logK_cal);
+    res[4]  = ds_sub(ds_add(loga_m[1], loga_m[5]), logK_arag);
+    res[5]  = ds_sub(ds_add(ds_add(loga_m[1], loga_m[2]), ds_mul_f(loga_m[5], 2.0f)), logK_dol);
+    res[6]  = ds_sub(ds_add(loga_m[1], loga_m[6]), logK_gyp);
+    res[7]  = ds_sub(ds_add(loga_m[8], loga_m[5]), logK_sid);
+    res[8]  = ds_sub(loga_m[9], logK_qtz);
+    res[9]  = ds_sub(loga_co2aq, logK_co2g);
+    res[10] = m[11]; res[11] = m[5]; res[12] = m[12]; res[13] = m[1];
+    res[14] = m[20]; res[15] = m[2]; res[16] = m[21]; res[17] = m[6];
+    res[18] = {max_res, 0.0f};
+    res[19] = {(float)it, 0.0f};
+
+    float2* dst = out_arr + (size_t)idx * 20;
+    for (int j = 0; j < 20; ++j) dst[j] = make_float2(res[j].hi, res[j].lo);
+}
+
 int main(int argc, char** argv) {
-    int N_cells = (argc >= 2) ? atoi(argv[1]) : 100000;
-    const char* out_path = (argc >= 3) ? argv[2] : "phreeqc_gpu_bench.json";
+    int N_cells = 100000;
+    const char* out_path = "phreeqc_gpu_bench.json";
+    bool use_hilo = false;
+    int pos = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--precision") == 0 && i + 1 < argc) {
+            ++i;
+            if (strcmp(argv[i], "hilo") == 0) use_hilo = true;
+            else if (strcmp(argv[i], "fp64") == 0) use_hilo = false;
+            else { fprintf(stderr, "Unknown precision '%s' (use fp64 or hilo)\n", argv[i]); return 1; }
+        } else {
+            if (pos == 0) N_cells = atoi(argv[i]);
+            else if (pos == 1) out_path = argv[i];
+            pos++;
+        }
+    }
 
     // Build real benchmark suite:
     //   Cell 0: USGS PHREEQC Example 1 — Canonical Standard Seawater (Nordstrom et al. 1979, 25 C, pH=8.22)
@@ -456,19 +791,58 @@ int main(int argc, char** argv) {
 
     int blk = 128;
     int grd = (N_cells + blk - 1) / blk;
-    // Warmup
-    phreeqc_batch_kernel<<<grd, blk>>>(d_T, d_pH, d_tot, d_out, N_cells);
-    CHECK_CUDA(cudaDeviceSynchronize());
-
-    auto tg0 = std::chrono::high_resolution_clock::now();
-    phreeqc_batch_kernel<<<grd, blk>>>(d_T, d_pH, d_tot, d_out, N_cells);
-    CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaDeviceSynchronize());
-    auto tg1 = std::chrono::high_resolution_clock::now();
-    double gpu_sec = std::chrono::duration<double>(tg1 - tg0).count();
-
+    double gpu_sec = 0.0;
     std::vector<double> h_gpu((size_t)N_cells * 20);
-    CHECK_CUDA(cudaMemcpy(h_gpu.data(), d_out, (size_t)N_cells * 20 * 8, cudaMemcpyDeviceToHost));
+
+    if (use_hilo) {
+        SpeciesDef sp_host[N_SPEC];
+        get_species_table(sp_host);
+        SpeciesDefDS sp_ds[N_SPEC];
+        for (int i = 0; i < N_SPEC; ++i) {
+            for (int k = 0; k < N_MAST; ++k) sp_ds[i].nu[k] = sp_host[i].nu[k];
+            sp_ds[i].z      = sp_host[i].z;
+            sp_ds[i].logK25 = to_f2(sp_host[i].logK25);
+            sp_ds[i].dH_kJ  = to_f2(sp_host[i].dH_kJ);
+            sp_ds[i].dh_a   = to_f2(sp_host[i].dh_a);
+            sp_ds[i].dh_b   = to_f2(sp_host[i].dh_b);
+        }
+        CHECK_CUDA(cudaMemcpyToSymbol(c_sp_ds, sp_ds, sizeof(sp_ds)));
+
+        std::vector<float2> T2(N_cells), pH2(N_cells), tot2((size_t)N_cells * N_MAST);
+        for (int i = 0; i < N_cells; ++i) { T2[i] = to_f2(h_T[i]); pH2[i] = to_f2(h_pH[i]); }
+        for (size_t i = 0; i < h_tot.size(); ++i) tot2[i] = to_f2(h_tot[i]);
+        float2 *d_T2 = nullptr, *d_pH2 = nullptr, *d_tot2 = nullptr, *d_out2 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_T2,   (size_t)N_cells * 8));
+        CHECK_CUDA(cudaMalloc(&d_pH2,  (size_t)N_cells * 8));
+        CHECK_CUDA(cudaMalloc(&d_tot2, (size_t)N_cells * N_MAST * 8));
+        CHECK_CUDA(cudaMalloc(&d_out2, (size_t)N_cells * 20 * 8));
+        CHECK_CUDA(cudaMemcpy(d_T2,   T2.data(),   (size_t)N_cells * 8, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_pH2,  pH2.data(),  (size_t)N_cells * 8, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_tot2, tot2.data(), (size_t)N_cells * N_MAST * 8, cudaMemcpyHostToDevice));
+
+        phreeqc_batch_hilo_kernel<<<grd, blk>>>(d_T2, d_pH2, d_tot2, d_out2, N_cells);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        auto tg0 = std::chrono::high_resolution_clock::now();
+        phreeqc_batch_hilo_kernel<<<grd, blk>>>(d_T2, d_pH2, d_tot2, d_out2, N_cells);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        gpu_sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tg0).count();
+
+        std::vector<float2> o2((size_t)N_cells * 20);
+        CHECK_CUDA(cudaMemcpy(o2.data(), d_out2, o2.size() * 8, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < o2.size(); ++i) h_gpu[i] = (double)o2[i].x + (double)o2[i].y;
+        cudaFree(d_T2); cudaFree(d_pH2); cudaFree(d_tot2); cudaFree(d_out2);
+    } else {
+        // Warmup
+        phreeqc_batch_kernel<<<grd, blk>>>(d_T, d_pH, d_tot, d_out, N_cells);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        auto tg0 = std::chrono::high_resolution_clock::now();
+        phreeqc_batch_kernel<<<grd, blk>>>(d_T, d_pH, d_tot, d_out, N_cells);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        gpu_sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tg0).count();
+        CHECK_CUDA(cudaMemcpy(h_gpu.data(), d_out, (size_t)N_cells * 20 * 8, cudaMemcpyDeviceToHost));
+    }
 
     // --- Exact Compiled CPU C++17 (-O3) 1T and 8T Benchmark & Parity Verification ---
     std::vector<double> h_cpu((size_t)N_cells * 20);
@@ -515,7 +889,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    printf("phreeqc-gpu: %d FP64 aqueous equilibrium cells (32 species, 6 minerals)\n", N_cells);
+    printf("phreeqc-gpu [%s]: %d aqueous equilibrium cells (32 species, 6 minerals)\n", use_hilo ? "hilo" : "fp64", N_cells);
     printf("  GPU (RTX 2070) = %.4f s (%.1fM cells/s) | CPU 1T (-O3) = %.3f s (%.1fx) | CPU 8T OpenMP = %.3f s (%.1fx)\n",
            gpu_sec, N_cells / gpu_sec / 1e6, cpu1t_sec, cpu1t_sec / gpu_sec, cpu8t_sec, cpu8t_sec / gpu_sec);
     printf("  FP64 Parity vs CPU Oracle: max_abs_diff = %.2e | Converged (<1e-10): %d/%d (%.2f%%, avg %.1f iters)\n",

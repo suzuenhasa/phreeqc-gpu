@@ -23,15 +23,16 @@ Reactive-transport hydrogeology, drinking-water contamination modeling, ocean ac
 
 | Metric | `phreeqc-gpu` (RTX 2070, FP64) | Compiled C++17 `-O3` CPU Oracle | Notes |
 | :--- | ---: | ---: | :--- |
-| **100,000 Heterogeneous Cells** | **0.230 s** (`435k` cells/s) | `10.83 s` (1T) / `2.03 s` (8T OMP) | **`47.1×` vs 1T / `8.8×` vs 8T** *(even on RTX 2070's 1:32 consumer FP64!)* |
-| **Convergence & FP64 Parity** | **100,000 / 100,000 (`100%`)** | **`max_abs_diff = 1.02e-11`** | Exact compiled C++17 FP64 oracle |
+| **100,000 Heterogeneous Cells (FP64 / Hi-Lo)** | **0.179 s** (FP64) / **0.144 s** (`--precision hilo`, 0 `.f64` ops!) | `10.40 s` (1T) / `1.82 s` (8T OMP) | **`72.1×` vs 1T / `12.6×` vs 8T** *(1.24× gain over FP64; thread-local 10×11 Jacobian is L1-spill bound)* |
+| **Convergence & Parity** | **100,000 / 100,000 (`100%`)** | FP64: **`1.02e-11`** \| Hi-Lo: **`7.01e-07`** | Exact compiled C++17 FP64 oracle |
 | **USGS Ex. 1 Standard Seawater (`25°C, pH=8.22`)** | `I = 0.6745`, `SI_Cal = +0.753`, `SI_Arag = +0.609`, `SI_Gyp = -0.637` | Published USGS Ex. 1: `I = 0.67`, `+0.75`, `+0.61`, `-0.64` | `pCO₂ = 404 ppm`; Free `Ca²⁺ = 89.6%` (`CaSO₄° = 9.7%`) |
 | **Ocean Acidification Aragonite Tipping Point** | **$\Omega_{\text{arag}} < 1$ at `pH = 7.606`** | `pCO₂ = 1,838 ppm` | Exact carbonate saturation crossover |
 
 ## Build & Run
 ```bash
 make ARCH=sm_75
-./phreeqc_gpu 100000 phreeqc_gpu_bench.json
+./phreeqc_gpu 100000 phreeqc_gpu_bench.json                  # Default IEEE-754 FP64
+./phreeqc_gpu 100000 phreeqc_gpu_bench.json --precision hilo # Optional FP32 Hi-Lo (0 .f64 ops, ~1.24x faster on RTX)
 ```
 
 ## License
